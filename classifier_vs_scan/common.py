@@ -62,8 +62,10 @@ def git_commit():
 
 def save_json(obj, name):
     path = osp.join(OUT_DIR, name)
-    with open(path, 'w') as f:
+    tmp = f'{path}.tmp'
+    with open(tmp, 'w') as f:
         json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
     print(f"Saved: {path}")
 
 
@@ -188,18 +190,22 @@ def build_classifier():
 
 def encode(encoder, windows, device, batch=256):
     """Run PatchTSTModel; returns (act128 at LAYER_IDX, pooled 768) per window."""
+    if len(windows) == 0:
+        return np.empty((0, C.D_MODEL), dtype=np.float32), np.empty((0, C.D_MODEL * 6), dtype=np.float32)
     import torch
     store = {}
     h = encoder.encoder.layers[LAYER_IDX].register_forward_hook(
         lambda m, i, o: store.__setitem__('a', (o[0] if isinstance(o, tuple) else o).detach()))
     acts, pooled = [], []
-    with torch.no_grad():
-        for i in range(0, len(windows), batch):
-            x = torch.tensor(windows[i:i + batch], device=device).permute(0, 2, 1)
-            out = encoder(past_values=x)
-            pooled.append(out.last_hidden_state.mean(dim=2).reshape(len(x), -1).cpu().numpy())
-            acts.append(store['a'].mean(dim=(1, 2)).cpu().numpy())
-    h.remove()
+    try:
+        with torch.no_grad():
+            for i in range(0, len(windows), batch):
+                x = torch.tensor(windows[i:i + batch], device=device).permute(0, 2, 1)
+                out = encoder(past_values=x)
+                pooled.append(out.last_hidden_state.mean(dim=2).reshape(len(x), -1).cpu().numpy())
+                acts.append(store['a'].mean(dim=(1, 2)).cpu().numpy())
+    finally:
+        h.remove()
     return np.concatenate(acts), np.concatenate(pooled)
 
 
@@ -225,20 +231,26 @@ def scan_c_subject(p_subj, s):
         try:
             from art.defences.detector.evasion.subsetscanning.scanner import Scanner
             from art.defences.detector.evasion.subsetscanning.scoring_functions import ScoringFunctions
-        except ImportError:
-            os.system('pip install -q adversarial-robustness-toolbox')
-            from art.defences.detector.evasion.subsetscanning.scanner import Scanner
-            from art.defences.detector.evasion.subsetscanning.scoring_functions import ScoringFunctions
+        except ImportError as exc:
+            raise ImportError("adversarial-robustness-toolbox is required for Method C.") from exc
         _ART.update(Scanner=Scanner, SF=ScoringFunctions, failures=0)
-    np.random.seed(zlib.crc32(f'{GROUP_SEED}-{s}'.encode()))
+    if p_subj.min() > A_MAX:
+        _ART['empty_subset'] = _ART.get('empty_subset', 0) + 1
+        return 0.0
+    rng_state = np.random.get_state()
     try:
+        np.random.seed(zlib.crc32(f'{GROUP_SEED}-{s}'.encode()))
         score, _, _, _ = _ART['Scanner'].fgss_for_nets(
             pvalues=np.stack([p_subj, p_subj], axis=2).astype(np.float64), a_max=A_MAX,
             restarts=RESTARTS, score_function=_ART['SF'].get_score_bj_fast)
         return float(score)
-    except Exception:
+    except Exception as exc:
         _ART['failures'] += 1
+        if _ART['failures'] == 1:
+            print(f"  [WARN] scan_c_subject failed: {type(exc).__name__}: {exc}")
         return np.nan
+    finally:
+        np.random.set_state(rng_state)
 
 
 def scan_c_scores(counts, edges, acts, direction, subj):
@@ -331,13 +343,19 @@ def evaluate(fold_scores, dd_groups, primary, competitors):
     per_fold = {m: {} for m in methods}
     for k, fs in enumerate(fold_scores, start=1):
         for m, d in fs.items():
-            thr = np.quantile(d['val_hc_loso'][1], 1 - REFER_RATE)
+            loso_vals = np.asarray(d['val_hc_loso'][1], dtype=float)
+            thr = np.nanquantile(loso_vals, 1 - REFER_RATE)
             ts, sc, lab = d['test']
+            sc = np.asarray(sc, dtype=float)
             ds, dsc = d['dd'] if 'dd' in d else (np.array([]), np.array([]))
+            dsc = np.asarray(dsc, dtype=float)
             for comp, pos in [('pd', sc[lab == 1]), ('dd', dsc)]:
                 if len(pos):
-                    y = np.r_[np.zeros((lab == 0).sum()), np.ones(len(pos))]
-                    per_fold[m].setdefault(comp, []).append(roc_auc_score(y, np.r_[sc[lab == 0], pos]))
+                    hc_s = sc[lab == 0]
+                    hc_ok, pos_ok = hc_s[np.isfinite(hc_s)], pos[np.isfinite(pos)]
+                    if len(hc_ok) and len(pos_ok):
+                        y = np.r_[np.zeros(len(hc_ok)), np.ones(len(pos_ok))]
+                        per_fold[m].setdefault(comp, []).append(roc_auc_score(y, np.r_[hc_ok, pos_ok]))
             pooled[m]['hc'] += list(sc[lab == 0]); pooled[m]['pd'] += list(sc[lab == 1])
             pooled[m]['hc_flag'] += list(sc[lab == 0] > thr); pooled[m]['pd_flag'] += list(sc[lab == 1] > thr)
             mine = np.array([assign.get(s) == k for s in ds], dtype=bool)
@@ -363,10 +381,12 @@ def evaluate(fold_scores, dd_groups, primary, competitors):
         rec = {'realised_specificity': round(float(1 - hcf.mean()), 4), 'comparisons': {}}
         for comp, (pos, flag) in comparisons(m).items():
             y, s = np.r_[np.zeros(len(hc)), np.ones(len(pos))], np.r_[hc, pos]
-            ci = bootstrap_auc_ci(y, s, n_boot=N_BOOT)
+            ok = np.isfinite(s)
+            ci = bootstrap_auc_ci(y[ok], s[ok], n_boot=N_BOOT)
             rec['comparisons'][comp] = {'n_pos': int(len(pos)), 'pooled_auc': ci['auc'],
                                         'ci': [ci['ci_low'], ci['ci_high']],
-                                        'sensitivity_at_10pct_referral': round(float(flag.mean()), 4)}
+                                        'sensitivity_at_10pct_referral': round(float(flag.mean()), 4),
+                                        'n_nonfinite': int((~ok).sum())}
             if comp in per_fold[m]:
                 rec['comparisons'][comp]['fold_auc'] = [round(float(np.mean(per_fold[m][comp])), 4),
                                                         round(float(np.std(per_fold[m][comp])), 4)]
@@ -421,4 +441,5 @@ def print_eval(res, comps=('pd', 'dd', 'any')):
 
 
 def load_fold(shift, k):
-    return dict(np.load(osp.join(FEAT_DIR, shift, f'fold{k}.npz'), allow_pickle=True))
+    with np.load(osp.join(FEAT_DIR, shift, f'fold{k}.npz'), allow_pickle=False) as z:
+        return {key: z[key] for key in z.files}

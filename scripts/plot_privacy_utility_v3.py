@@ -169,7 +169,9 @@ if has_ds:
                  linewidth=1.8,
                  label='DeepScan AUC (Method A)', zorder=5)
 
-    ax2.set_ylim(0.65, 0.85)
+    y_lo = min(0.65, min(a - s for a, s in zip(ds_auc, ds_std)) - 0.03)
+    y_hi = min(1.0, max(0.85, max(a + s for a, s in zip(ds_auc, ds_std)) + 0.03))
+    ax2.set_ylim(y_lo, y_hi)
     ax2.tick_params(axis='y', labelcolor=C_AUC)
 
     # Style right spine to match axis color

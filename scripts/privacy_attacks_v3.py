@@ -114,9 +114,10 @@ def dp_max_membership_auc(eps):
     """Largest membership AUC any attack can reach against a pure eps-DP release."""
     if eps is None:
         return 1.0
-    e = np.exp(eps)
-    x = 1.0 / (1.0 + e)                                  # where the two bounds meet
-    return float(e * x ** 2 / 2 + (1 - x) - (1 - x) ** 2 / (2 * e))
+    if eps <= 0:
+        raise ValueError(f"eps must be positive, got {eps}")
+    # Exact area under TPR <= min(e^eps * FPR, 1 - e^-eps * (1 - FPR)) simplifies to 1 / (1 + e^-eps).
+    return float(1.0 / (1.0 + np.exp(-eps)))
 
 
 def counts_of(bins):
@@ -127,7 +128,9 @@ def counts_of(bins):
 def noisy(counts, eps, rng):
     if eps is None:
         return counts
-    scale = counts.shape[0] * W_CAP / eps               # person-level L1 sensitivity / eps
+    if eps <= 0:
+        raise ValueError(f"eps must be positive, got {eps}")
+    scale = 2.0 * counts.shape[0] * W_CAP / eps         # bounded (replace-one) L1 sensitivity / eps
     return np.clip(counts + rng.laplace(0.0, scale, counts.shape), 0.0, None)
 
 
@@ -141,8 +144,11 @@ def feature(counts):
 
 
 def moments(counts, centres):
-    """Per-neuron mean and spread implied by a release (centres in standardised units)."""
-    p = np.exp(log_probs(counts))
+    """Per-neuron mean and spread implied by a release (centres in standardised units).
+    Uses raw empirical bin frequencies (no add-one smoothing, which would pull single-volunteer
+    releases 50% toward the min-max midpoint even with zero noise)."""
+    row_sum = counts.sum(axis=1, keepdims=True)
+    p = np.where(row_sum > 0, counts / np.where(row_sum > 0, row_sum, 1.0), 1.0 / counts.shape[1])
     m1 = (p * centres).sum(axis=1)
     return np.r_[m1, np.sqrt(np.maximum((p * centres ** 2).sum(axis=1) - m1 ** 2, 0.0))]
 
@@ -160,7 +166,8 @@ def nearest_mean_scores(recon, gallery_means):
 def skill(recon, true_means, pop_mean):
     num = ((recon - true_means) ** 2).sum(axis=1)
     den = ((pop_mean[None, :] - true_means) ** 2).sum(axis=1)
-    return float(np.mean(1.0 - num / den))
+    safe_den = np.where(den > 0, den, 1.0)
+    return float(np.mean(np.where(den > 0, 1.0 - num / safe_den, 0.0)))
 
 
 class Gen(nn.Module):
@@ -234,28 +241,35 @@ for k in range(1, C.N_SPLITS + 1):
     pool = np.concatenate([hc_train, np.load(act_path(k, f'{LAYER}_val_hc'))])
     pool_subj = np.concatenate([np.load(act_path(k, 'hc_train_subj')), np.load(act_path(k, 'val_hc_subj'))])
     bins = bin_index(pool, edges)
-    scaler_x = StandardScaler().fit(pool)
+
+    subjects = rng.permutation(np.unique(pool_subj))
+    attackers, cands = subjects[:len(subjects) // 2], subjects[len(subjects) // 2:]
+    # Give att_shadow enough volunteers for balanced member/non-member splits at max(MEMBER_SIZES)
+    n_sh = min(len(attackers) - 1, max(2 * max(MEMBER_SIZES), len(attackers) // 2))
+    att_pop, att_shadow = attackers[:-n_sh], attackers[-n_sh:]
+    att_idx = np.where(np.isin(pool_subj, attackers))[0]
+
+    # Fit standardisation strictly on attacker subjects (zero peeking at candidate statistics)
+    scaler_x = StandardScaler().fit(pool[att_idx])
     pool_z = scaler_x.transform(pool)
     inner = edges[:, 1:-1]
-    width = inner[:, 1] - inner[:, 0]
+    width = inner[:, 1] - inner[:, 0] if inner.shape[1] > 1 else scaler_x.scale_
     centres = np.concatenate([inner[:, :1] - width[:, None] / 2, (inner[:, 1:] + inner[:, :-1]) / 2,
                               inner[:, -1:] + width[:, None] / 2], axis=1)
     centres = (centres - scaler_x.mean_[:, None]) / scaler_x.scale_[:, None]
 
-    subjects = rng.permutation(np.unique(pool_subj))
-    attackers, cands = subjects[:len(subjects) // 2], subjects[len(subjects) // 2:]
-    att_pop, att_shadow = attackers[:len(attackers) // 2], attackers[len(attackers) // 2:]
-    contrib, gallery = {}, {}
+    contrib, gallery, fresh_mem = {}, {}, {}
     for s in subjects:
         idx = rng.permutation(np.where(pool_subj == s)[0])
         contrib[s], gallery[s] = idx[:W_CAP], idx[W_CAP:]
+        fresh_mem[s] = gallery[s][:W_CAP]   # matched W_CAP window budget for fresh MIA (as v2)
     n_c = len(cands)
     rel_means = np.stack([pool_z[contrib[s]].mean(0) for s in cands])
     gal_means = np.stack([pool_z[gallery[s]].mean(0) for s in cands])
-    att_idx = np.where(np.isin(pool_subj, attackers))[0]
     pop_mean = pool_z[att_idx].mean(0)
     pop_lp = log_probs(counts_of(bins[np.concatenate([contrib[s] for s in att_pop])]))
-    print(f"Volunteers {len(subjects)}: attacker subjects {len(attackers)}, candidates {n_c} "
+    print(f"Volunteers {len(subjects)}: attacker subjects {len(attackers)} "
+          f"(pop {len(att_pop)}, shadow {len(att_shadow)}), candidates {n_c} "
           f"(chance top-1 {1 / n_c:.3f})")
 
     # Utility under the same noise (val-HC reference capped at W_CAP windows per person)
@@ -335,7 +349,9 @@ for k in range(1, C.N_SPLITS + 1):
             return (rel_lp[rows, b] - pop_lp[rows, b]).mean(axis=0)     # 128 per-neuron log-ratios
         rec['membership'] = {}
         for size in MEMBER_SIZES:
-            # shadow model trained on attacker subjects only
+            if size >= len(att_shadow) or size >= len(cands):
+                raise ValueError(f"member size {size} must be < len(att_shadow)={len(att_shadow)} and len(cands)={len(cands)}")
+            # shadow model trained on attacker subjects only (balanced members / non-members)
             sh_X = {'exact': [], 'fresh': []}; sh_y = []
             for _ in range(N_SHADOW):
                 perm = rng.permutation(att_shadow)
@@ -343,15 +359,15 @@ for k in range(1, C.N_SPLITS + 1):
                 rl = log_probs(noisy(counts_of(bins[np.concatenate([contrib[s] for s in mem])]), eps, rng))
                 for s, lab_ in [(s, 1) for s in mem] + [(s, 0) for s in non]:
                     sh_X['exact'].append(lr_feats(rl, contrib[s]))
-                    sh_X['fresh'].append(lr_feats(rl, gallery[s])); sh_y.append(lab_)
-            shadow = {a: LogisticRegression(max_iter=500).fit(sh_X[a], sh_y) for a in sh_X}
+                    sh_X['fresh'].append(lr_feats(rl, fresh_mem[s])); sh_y.append(lab_)
+            shadow = {a: LogisticRegression(max_iter=500, class_weight='balanced').fit(sh_X[a], sh_y) for a in sh_X}
             aucs = {key: [] for key in ['lr_exact', 'lr_fresh', 'shadow_exact', 'shadow_fresh']}
             for _ in range(N_MEM_ONE if size == 1 else N_MEM_REPEATS):
                 perm = rng.permutation(cands)
                 mem, non = perm[:size], perm[size:]
                 rl = log_probs(noisy(counts_of(bins[np.concatenate([contrib[s] for s in mem])]), eps, rng))
                 y = np.r_[np.ones(len(mem)), np.zeros(len(non))]
-                for a, src in [('exact', contrib), ('fresh', gallery)]:
+                for a, src in [('exact', contrib), ('fresh', fresh_mem)]:
                     F = np.array([lr_feats(rl, src[s]) for s in np.r_[mem, non]])
                     aucs[f'lr_{a}'].append(roc_auc_score(y, F.sum(axis=1)))
                     aucs[f'shadow_{a}'].append(roc_auc_score(y, shadow[a].decision_function(F)))

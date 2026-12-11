@@ -54,15 +54,29 @@ SRC_FS    = 200
 
 MOTOR_ITEMS = ['tremor', 'slowness', 'stiffness', 'walk_well', 'mobility_well', 'dyskinesia', 'sanpar_onoff']
 
-session = requests.Session()
+import threading, re
+_TLS = threading.local()
+
+
+def _session():
+    s = getattr(_TLS, 'session', None)
+    if s is None:
+        s = requests.Session()
+        _TLS.session = s
+    return s
 
 
 def get(url, rng=None, tries=5):
+    expected = None if rng is None else (rng[1] - rng[0] + 1)
     for i in range(tries):
         try:
-            r = session.get(url, headers={'Range': f'bytes={rng[0]}-{rng[1]}'} if rng else {}, timeout=120)
-            if r.status_code in (200, 206):
-                return r.content
+            r = _session().get(url, headers={'Range': f'bytes={rng[0]}-{rng[1]}'} if rng else {}, timeout=120)
+            if rng is None:
+                if r.status_code == 200:
+                    return r.content
+            else:
+                if r.status_code == 206 and len(r.content) == expected:
+                    return r.content
         except requests.RequestException:
             pass
         time.sleep(2 ** i)
@@ -121,6 +135,8 @@ def read_segment(row, hdr, t0, t1):
 
 
 def windows_of(sig200):
+    if sig200 is None or not np.isfinite(sig200).all():
+        return None, None
     sig = resample_poly(sig200, 1, 2, axis=1).astype(np.float32)          # 200 -> 100 Hz
     if sig.shape[1] < C.WINDOW_SIZE:
         return None, None
@@ -128,13 +144,16 @@ def windows_of(sig200):
     intensity = np.linalg.norm(raw_w[:, 0:3], axis=1).std(axis=1)          # acc magnitude SD per window (g)
     w = segment_windows(bandpass_filter(sig, lowcut=C.LOWCUT, highcut=C.HIGHCUT, fs=C.FS),
                         window_size=C.WINDOW_SIZE, step=C.WINDOW_SIZE)
-    keep = np.where(intensity >= STILL_G)[0]
+    finite = np.isfinite(w).all(axis=(1, 2)) & np.isfinite(intensity)
+    keep = np.where(finite & (intensity >= STILL_G))[0]
     if len(keep) > MAX_WIN:
         keep = keep[np.linspace(0, len(keep) - 1, MAX_WIN).round().astype(int)]
     return w[keep], intensity[keep]
 
 
 def do_patient(pid, files, ema, headers):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', str(pid)):
+        raise ValueError(f"Unsafe patient ID: {pid!r}")
     path = osp.join(OUT, f'{pid}.npz')
     pe = ema[ema['ID'].astype(str) == pid].reset_index(drop=True)
     if MAX_BEEPS:
@@ -167,8 +186,10 @@ def do_patient(pid, files, ema, headers):
                 W.append(w.astype(np.float16)); B += [bi] * len(w); SD += [side] * len(w); I.append(inten)
     if not W:
         print(f'  {pid}: no windows'); return None
-    np.savez_compressed(path, windows=np.concatenate(W), beep=np.array(B, np.int32), side=np.array(SD),
+    tmp_npz = osp.join(OUT, f'{pid}.tmp.npz')
+    np.savez_compressed(tmp_npz, windows=np.concatenate(W), beep=np.array(B, np.int32), side=np.array(SD),
                         intensity=np.concatenate(I).astype(np.float32))
+    os.replace(tmp_npz, path)
     for side in ('left', 'right'):
         c = dict((b, (cv, n)) for b, cv, n in cover[side])
         pe[f'cover_{side}'] = [c.get(b, (0, 0))[0] for b in range(len(pe))]
@@ -181,14 +202,14 @@ if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     t_start = time.time()
     files, ema_id = file_table()
-    ema = pd.read_csv(io.BytesIO(get(f'{API}/access/datafile/{ema_id}')), parse_dates=['beep_time_start', 'beep_time_end'])
+    ema = pd.read_csv(io.BytesIO(get(f'{API}/access/datafile/{ema_id}')), dtype={'ID': str},
+                      parse_dates=['beep_time_start', 'beep_time_end'])
     ema = ema.dropna(subset=['beep_time_start']).sort_values(['ID', 'beep_time_start'])
     pids = sorted(files['patient'].unique()) if not PATIENTS else PATIENTS
     print(f'{len(files)} wrist files, {len(pids)} patients, {len(ema)} EMA rows; PRE_MIN={PRE_MIN} -> {OUT}')
 
     beeps_path = osp.join(OUT, 'beeps.csv')
     done = pd.read_csv(beeps_path, dtype={'ID': str}) if osp.exists(beeps_path) else pd.DataFrame()
-    tables = [done] if len(done) else []
     for pid in pids:
         if osp.exists(osp.join(OUT, f'{pid}.npz')) and len(done) and (done['ID'].astype(str) == pid).any():
             print(f'  {pid}: done'); continue
@@ -200,9 +221,14 @@ if __name__ == '__main__':
         if pe is None:
             continue
         pe['ID'] = pid
-        tables.append(pe)
-        pd.concat(tables, ignore_index=True).to_csv(beeps_path, index=False)
-        z = np.load(osp.join(OUT, f'{pid}.npz'))
-        print(f"  {pid}: {len(pe)} beeps, {len(z['beep'])} windows, coverage L {pe['cover_left'].mean():.2f} "
+        if len(done):
+            done = done[done['ID'].astype(str) != pid]
+        done = pd.concat([done, pe], ignore_index=True)
+        tmp_csv = f'{beeps_path}.tmp'
+        done.to_csv(tmp_csv, index=False)
+        os.replace(tmp_csv, beeps_path)
+        with np.load(osp.join(OUT, f'{pid}.npz')) as z:
+            n_win_pid = len(z['beep'])
+        print(f"  {pid}: {len(pe)} beeps, {n_win_pid} windows, coverage L {pe['cover_left'].mean():.2f} "
               f"R {pe['cover_right'].mean():.2f} ({time.time() - t0:.0f} s)")
     print(f'DONE {time.time() - t_start:.0f} s')

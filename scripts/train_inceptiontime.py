@@ -23,11 +23,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
@@ -221,7 +216,7 @@ for fold_idx, fold in enumerate(folds):
     if osp.exists(ckpt_path):
         print(f"Checkpoint found — skipping training for fold {fold_idx+1}")
         model = InceptionTime().to(device)
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model.eval()
     else:
         print(f"Train: {train_win.shape[0]:,}  HC={(train_lab==0).sum():,}  PD={(train_lab==1).sum():,}")
@@ -265,7 +260,7 @@ for fold_idx, fold in enumerate(folds):
                     print(f"Early stopping at epoch {epoch}")
                     break
 
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model.eval()
 
     # ── Subject-level evaluation ──────────────────────────────────────────────

@@ -12,9 +12,11 @@ Attack score for target t (likelihood ratio, averaged over t's windows, summed o
 Members inflate the site counts in their own bins, so they score higher. Membership AUC 0.5 = no leakage.
 
 Defence: per-subject contribution cap (W_CAP windows) + Laplace noise on every count.
-One subject changes at most W_CAP counts per neuron, so the L1 sensitivity of the full
-count matrix is n_neurons * W_CAP and Laplace(scale = n_neurons * W_CAP / eps) gives
-eps-DP per site release (subject-level). Negative noisy counts are clipped to 0 (post-processing).
+Under bounded (replace-one) user-level adjacency for a fixed-size site release, replacing one
+subject moves at most W_CAP counts out of their bins and W_CAP counts into another subject's bins
+per neuron, so the L1 sensitivity of the full count matrix is 2 * n_neurons * W_CAP and
+Laplace(scale = 2 * n_neurons * W_CAP / eps) gives bounded eps-DP per site release.
+Negative noisy counts are clipped to 0 (post-processing).
 
 Utility: Method A AUC on the fold's test set using a (noisy) reference from BACKGROUND.
 
@@ -72,10 +74,12 @@ def capped(acts, subj, rng):
 
 
 def release(acts, edges, eps, rng):
-    """Counts a site would transmit, optionally with eps-DP Laplace noise."""
+    """Counts a site would transmit, optionally with bounded (replace-one) eps-DP Laplace noise."""
     counts = site_counts(acts, edges).astype(float)
     if eps is not None:
-        scale = counts.shape[0] * W_CAP / eps
+        if eps <= 0:
+            raise ValueError(f"eps must be positive, got {eps}")
+        scale = 2.0 * counts.shape[0] * W_CAP / eps
         counts = np.clip(counts + rng.laplace(0.0, scale, counts.shape), 0.0, None)
     return counts
 
@@ -124,6 +128,8 @@ for k in range(1, C.N_SPLITS + 1):
                           for s in np.r_[site, nonmem]]
                 y = np.r_[np.ones(len(site)), np.zeros(len(nonmem))]
                 aucs.append(roc_auc_score(y, scores))
+            if not aucs:
+                raise ValueError(f"No valid non-member splits for site size {size} (pool={len(subjects)})")
             key = f'size{size}_eps{eps}'
             fold_rec['membership'][key] = [round(float(np.mean(aucs)), 4), round(float(np.std(aucs)), 4)]
             print(f"Membership AUC  site={size:>3}  eps={str(eps):>5}: "

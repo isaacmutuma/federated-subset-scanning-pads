@@ -86,7 +86,9 @@ for shift in SHIFT_LIST:
             print(f"  [{shift}] fold {k}: exists, skipped")
             continue
         model, _ = build_classifier()
-        model.load_state_dict(torch.load(osp.join(C.CKPT_DIR, f'patchtst_fold{k}_best.pt'), map_location=device))
+        model.load_state_dict(
+            torch.load(osp.join(C.CKPT_DIR, f'patchtst_fold{k}_best.pt'), map_location=device, weights_only=True)
+        )
         model.to(device).eval()
 
         tr0 = np.isin(S0, fold['train_subjects'])

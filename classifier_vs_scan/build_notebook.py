@@ -79,7 +79,7 @@ Sanity check printed per fold: classifier AUC should be close to the main result
 Method A close to 0.860, since the windows, folds and checkpoints are the same.
 """)
 code("""
-!SHIFTS=none python classifier_vs_scan/extract_features.py 2>&1 | grep -vE "Redirects|^W[0-9]" | tail -20
+!set -o pipefail; SHIFTS=none python classifier_vs_scan/extract_features.py 2>&1 | grep -vE "Redirects|^W[0-9]" | tail -20
 """)
 
 md("""
@@ -87,7 +87,7 @@ md("""
 Rule: `scan_A − clf_K1` on HC vs other disorders, paired AUC CI above 0.
 """)
 code("""
-!python classifier_vs_scan/exp1_unseen_disorders.py > /content/cvs_exp1.log 2>&1; tail -n 45 /content/cvs_exp1.log
+!python classifier_vs_scan/exp1_unseen_disorders.py > /content/cvs_exp1.log 2>&1 && tail -n 45 /content/cvs_exp1.log || (tail -n 45 /content/cvs_exp1.log; exit 1)
 """)
 
 md("""
@@ -96,7 +96,7 @@ amp0.7, noise, rate25 (25 Hz watch), rotate30 (watch worn rotated), speed0.8 (sl
 combined. Only the screened population is shifted; the server side stays PADS.
 """)
 code("""
-!SHIFTS=amp0.7,noise,rate25,rotate30,speed0.8,combined python classifier_vs_scan/extract_features.py 2>&1 | grep -E "\\] fold|windows|DONE|Error|Traceback"
+!set -o pipefail; SHIFTS=amp0.7,noise,rate25,rotate30,speed0.8,combined python classifier_vs_scan/extract_features.py 2>&1 | grep -E "\\] fold|windows|DONE|Error|Traceback"
 """)
 
 md("""
@@ -104,15 +104,15 @@ md("""
 Rule per shift: `scan_A` beats both `clf_K1` and `clf_K2` on sensitivity at 10% referral (HC vs PD+DD).
 """)
 code("""
-!python classifier_vs_scan/exp2_population_shift.py > /content/cvs_exp2.log 2>&1; tail -n 12 /content/cvs_exp2.log
+!python classifier_vs_scan/exp2_population_shift.py > /content/cvs_exp2.log 2>&1 && tail -n 12 /content/cvs_exp2.log || (tail -n 30 /content/cvs_exp2.log; exit 1)
 """)
 
 md("""
 ## 6. Experiment 3 — histograms vs simpler trackers at equal privacy
-Rule: at ε = 1, `hist` beats `diag_gauss` and `full_gauss` on pooled AUC (paired CI above 0).
+Rule: at ε = 1, `hist` beats `diag_gauss` and `full_gauss` on single-release pooled AUC (paired CI above 0).
 """)
 code("""
-!python classifier_vs_scan/exp3_private_references.py > /content/cvs_exp3.log 2>&1; tail -n 20 /content/cvs_exp3.log
+!python classifier_vs_scan/exp3_private_references.py > /content/cvs_exp3.log 2>&1 && tail -n 25 /content/cvs_exp3.log || (tail -n 30 /content/cvs_exp3.log; exit 1)
 """)
 
 md("""
@@ -121,7 +121,7 @@ Masked-patch reconstruction pretraining per fold: `ssl_hc` (healthy windows only
 and `ssl_all` (all training windows, labels discarded). Checkpoints are saved, so a restart resumes.
 """)
 code("""
-!python classifier_vs_scan/exp4_label_free_encoder.py > /content/cvs_exp4.log 2>&1; grep -E "pretrain|saved" /content/cvs_exp4.log | tail -12; tail -n 30 /content/cvs_exp4.log
+!python classifier_vs_scan/exp4_label_free_encoder.py > /content/cvs_exp4.log 2>&1 && (grep -E "pretrain|saved" /content/cvs_exp4.log | tail -12; tail -n 30 /content/cvs_exp4.log) || (tail -n 40 /content/cvs_exp4.log; exit 1)
 """)
 
 md("""
@@ -132,7 +132,7 @@ two-tailed scan beats the classifier trend (signed and absolute) for ≥ 2 of th
 Per-fold scores are cached, so a restart resumes.
 """)
 code("""
-!python classifier_vs_scan/exp5_monitoring.py > /content/cvs_exp5.log 2>&1; grep -E "done|cached" /content/cvs_exp5.log | tail -5; tail -n 45 /content/cvs_exp5.log
+!python classifier_vs_scan/exp5_monitoring.py > /content/cvs_exp5.log 2>&1 && (grep -E "done|cached" /content/cvs_exp5.log | tail -5; tail -n 45 /content/cvs_exp5.log) || (tail -n 45 /content/cvs_exp5.log; exit 1)
 """)
 
 md("""
@@ -143,8 +143,8 @@ Rule: the personal scan's within-person correlation with self-reported motor sym
 both the classifier P(PD) and plain movement intensity (paired CIs > 0).
 """)
 code("""
-!python classifier_vs_scan/habets_fetch.py 2>&1 | tail -n 25
-!python classifier_vs_scan/exp6_habets_monitoring.py > /content/cvs_exp6.log 2>&1; tail -n 30 /content/cvs_exp6.log
+!set -o pipefail; python classifier_vs_scan/habets_fetch.py 2>&1 | tail -n 25
+!python classifier_vs_scan/exp6_habets_monitoring.py > /content/cvs_exp6.log 2>&1 && tail -n 30 /content/cvs_exp6.log || (tail -n 40 /content/cvs_exp6.log; exit 1)
 """)
 
 md("""
@@ -155,8 +155,8 @@ WORKERS=4 subjects in parallel. Resumable: re-run the cell if the runtime discon
 Rule: median per-person false-alarm rate of the personal scan <= 10% and flagged days <= 10%.
 """)
 code("""
-!WORKERS=4 python classifier_vs_scan/imu50_fetch.py 2>&1 | tail -n 55
-!python classifier_vs_scan/exp7_imu50_false_alarms.py > /content/cvs_exp7.log 2>&1; tail -n 14 /content/cvs_exp7.log
+!set -o pipefail; WORKERS=4 python classifier_vs_scan/imu50_fetch.py 2>&1 | tail -n 55
+!python classifier_vs_scan/exp7_imu50_false_alarms.py > /content/cvs_exp7.log 2>&1 && tail -n 14 /content/cvs_exp7.log || (tail -n 30 /content/cvs_exp7.log; exit 1)
 """)
 
 md("## 9. Summary and backup")
@@ -164,13 +164,18 @@ code("""
 import json, shutil, datetime
 def load(n):
     p = os.path.join(CVS_DIR, n)
-    return json.load(open(p)) if os.path.exists(p) else None
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return json.load(f)
 for name in ['exp1_unseen_disorders.json', 'exp2_population_shift.json', 'exp3_private_references.json', 'exp5_monitoring.json',
              'exp6_habets_monitoring.json', 'exp7_imu50_false_alarms.json']:
     r = load(name)
     if r is None:
         print('[missing]', name); continue
-    rules = [r['rule']] if r.get('rule') is not None else [v['rule'] for v in r.get('by_shift', {}).values()] or [r['summary']['rule']]
+    rules = ([r['rule']] if r.get('rule') is not None
+             else [v['rule'] for v in r.get('by_shift', {}).values()]
+             or ([r['summary']['rule']] if 'rule' in r.get('summary', {}) else [None]))
     print(name, '->', rules)
 stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M')
 bdir = f'/content/drive/MyDrive/results_backup_cvs_{stamp}'
@@ -185,5 +190,7 @@ nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance":
                                    "kernelspec": {"name": "python3", "display_name": "Python 3"},
                                    "language_info": {"name": "python"}},
       "nbformat": 4, "nbformat_minor": 0}
-json.dump(nb, open(sys.argv[1], "w"), indent=1)
+out_path = sys.argv[1] if len(sys.argv) > 1 else 'classifier_vs_scan/classifier_vs_scan_pipeline.ipynb'
+with open(out_path, "w") as f:
+    json.dump(nb, f, indent=1)
 print("cells:", len(cells))

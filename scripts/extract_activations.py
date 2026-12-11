@@ -39,11 +39,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
@@ -238,9 +233,15 @@ for fold_idx, fold in enumerate(folds):
 
     print(f"\n{'='*55}\nFOLD {k}/{C.N_SPLITS}\n{'='*55}")
 
-    # Skip if already extracted for both layers (incl. metadata added for federated sim)
-    files_needed = [f'activations_fold{k}_{layer}_hc_train.npy' for layer in LAYERS_TO_EXTRACT]
-    files_needed.append(f'activations_fold{k}_hc_train_subj.npy')
+    # Skip only if ALL fold files (through norm_std.npy, written last) exist
+    files_needed = [f'activations_fold{k}_{layer}_{s}.npy'
+                    for layer in LAYERS_TO_EXTRACT for s in ('hc_train', 'val_hc', 'val_pd', 'test')]
+    files_needed += [f'activations_fold{k}_{s}.npy' for s in (
+        'test_labels', 'test_subj', 'hc_train_subj', 'val_hc_subj', 'val_pd_subj',
+        'hc_train_task', 'val_hc_task', 'val_pd_task', 'test_task',
+        'hc_train_wrist', 'val_hc_wrist', 'val_pd_wrist', 'test_wrist',
+        'norm_mean', 'norm_std',
+    )]
     if not FORCE_REEXTRACT and all(osp.exists(osp.join(ACT_DIR, f)) for f in files_needed):
         print(f"Already extracted — skipping fold {k}")
         continue
@@ -270,7 +271,7 @@ for fold_idx, fold in enumerate(folds):
           f"Val PD: {val_pd_win.shape[0]:,}  Test: {test_win.shape[0]:,}")
 
     model = PatchTSTClassifier().to(device)
-    model.load_state_dict(torch.load(ckpt_path, map_location=device))
+    model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
     model.eval()
     print(f"Loaded: {ckpt_path}")
 

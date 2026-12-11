@@ -92,27 +92,27 @@ rebuilt automatically. Folds that already exist are skipped; `FORCE_REEXTRACT = 
 """)
 code("""
 FORCE_REEXTRACT = False
-!FORCE_REEXTRACT={int(FORCE_REEXTRACT)} MR_ACT_DIR={MR_ACT} python minirocket_scan/extract_minirocket_features.py 2>&1 | grep -E "Windows|HC=|FOLD|HC train|Features|Already|Saved|done|Error|Traceback" | tail -40
+!set -o pipefail; FORCE_REEXTRACT={int(FORCE_REEXTRACT)} MR_ACT_DIR={MR_ACT} python minirocket_scan/extract_minirocket_features.py 2>&1 | grep -E "Windows|HC=|FOLD|HC train|Features|Already|Saved|done|Error|Traceback" | tail -40
 """)
 
 md("## 3. DeepScan on MiniROCKET features (same script and settings as PatchTST)")
 code("""
-!ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYERS=minirocket python scripts/run_deepscan.py 2>&1 | grep -vE "^Fold [0-9] —|^fatal" | tail -40
+!set -o pipefail; ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYERS=minirocket python scripts/run_deepscan.py 2>&1 | grep -vE "^Fold [0-9] —" | tail -40
 """)
 
 md("## 4. Federated pseudo-site simulation")
 code("""
-!ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/run_federated_sim.py 2>&1 | grep -E "FOLD|Central|SUMMARY|transmits|Error|Traceback"
+!set -o pipefail; ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/run_federated_sim.py 2>&1 | grep -E "FOLD|Central|SUMMARY|transmits|Error|Traceback"
 """)
 
 md("## 5. Privacy — re-identification sweep")
 code("""
-!ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/privacy_analysis_bins.py 2>&1 | grep -E "Raw|N_BINS|ReID|DeepScan|Error|Traceback"
+!set -o pipefail; ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/privacy_analysis_bins.py 2>&1 | grep -E "Raw|N_BINS|ReID|DeepScan|Error|Traceback"
 """)
 
 md("## 6. Privacy — membership inference on shared histograms (+ DP)")
 code("""
-!ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/privacy_membership.py 2>&1 | grep -E "FOLD|Membership|Method A|SUMMARY|Error|Traceback" | tail -40
+!set -o pipefail; ACT_DIR={MR_ACT} RESULTS_DIR={MR_DIR} LAYER=minirocket python scripts/privacy_membership.py 2>&1 | tail -40
 """)
 
 md("""
@@ -141,5 +141,7 @@ nb = {"cells": cells, "metadata": {
         "kernelspec": {"name": "python3", "display_name": "Python 3"},
         "language_info": {"name": "python"}},
       "nbformat": 4, "nbformat_minor": 0}
-json.dump(nb, open(sys.argv[1], "w"), indent=1)
+out_path = sys.argv[1] if len(sys.argv) > 1 else 'minirocket_scan/minirocket_scan_pipeline.ipynb'
+with open(out_path, "w") as f:
+    json.dump(nb, f, indent=1)
 print("cells:", len(cells))

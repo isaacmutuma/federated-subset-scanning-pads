@@ -37,11 +37,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
@@ -59,6 +54,8 @@ SITE_COUNTS = [int(x) for x in os.environ.get('SITE_COUNTS', '3').split(',')]
 # 'random': each subject draws a site independently (original run; sites can be uneven)
 # 'balanced': shuffled subjects split into equal-size sites (needed at 10-20 sites, else empty sites)
 ASSIGN     = os.environ.get('ASSIGN', 'random')
+if ASSIGN not in {'random', 'balanced'}:
+    raise ValueError(f"ASSIGN must be 'random' or 'balanced', got {ASSIGN!r}")
 RUN_TAG    = os.environ.get('RUN_TAG', '')
 N_REPEATS  = 10                       # site assignments per fold
 # HC splits that sites hold as their local healthy reference. 'val_hc' alone is ~13 subjects

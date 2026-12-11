@@ -18,11 +18,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 

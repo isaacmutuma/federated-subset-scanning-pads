@@ -24,11 +24,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
@@ -101,11 +96,9 @@ PD_STR = next(l for l in all_labels_found if 'parkinson' in l.lower() or l == 'P
 LABEL_MAP = {HC_STR: 0, PD_STR: 1}
 print(f'HC="{HC_STR}"  PD="{PD_STR}"')
 
-# RightWrist only — consistent with all other models
-filtered = manifest[
-    manifest['label'].isin([HC_STR, PD_STR]) &
-    (manifest['wrist'] == C.TRAIN_WRIST)
-].copy()
+filtered = manifest[manifest['label'].isin([HC_STR, PD_STR])].copy()
+if C.TRAIN_WRIST is not None:
+    filtered = filtered[filtered['wrist'] == C.TRAIN_WRIST]
 print(f'Subjects: {filtered["patient_id"].nunique()}  Rows: {len(filtered)}')
 
 all_windows, all_labels_out, all_subject_ids = [], [], []
@@ -146,8 +139,11 @@ class TSPulseDataset(Dataset):
         return len(self.windows)
 
     def __getitem__(self, idx):
-        x = self.windows[idx].permute(1, 0)   # (200, 6)
-        x = F.pad(x, (0, 0, 0, 312))          # (512, 6)
+        x = self.windows[idx].permute(1, 0)   # (T, 6)
+        pad_len = 512 - x.shape[0]
+        if pad_len < 0:
+            raise ValueError(f"Window length {x.shape[0]} exceeds TSPulse context length 512")
+        x = F.pad(x, (0, 0, 0, pad_len))      # (512, 6)
         return {'past_values': x, 'target_values': self.labels[idx]}
 
 
@@ -218,7 +214,7 @@ for fold_idx, fold in enumerate(folds):
             revision='tspulse-block-dualhead-512-p16-r1',
             **MODEL_CONFIG
         )
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model = model.to(device)
         model.eval()
     else:
@@ -288,7 +284,7 @@ for fold_idx, fold in enumerate(folds):
                     print(f"Early stopping at epoch {epoch}  (best val: {best_val_loss:.4f})")
                     break
 
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model.eval()
 
     # ── Subject-level evaluation — mean pool window probabilities ─────────────

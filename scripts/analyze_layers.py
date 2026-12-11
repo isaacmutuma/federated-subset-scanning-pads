@@ -74,17 +74,19 @@ subject_ids = np.load(osp.join(C.OUTPUT_DIR, 'subject_ids.npy'))
 with open(osp.join(C.OUTPUT_DIR, 'fold_splits.pkl'), 'rb') as f:
     folds = pickle.load(f)
 
+# Use held-out validation subjects (never test_subjects) for layer selection to prevent test leakage
 fold       = folds[0]
 train_mask = np.isin(subject_ids, fold['train_subjects'])
-test_mask  = np.isin(subject_ids, fold['test_subjects'])
+eval_mask  = np.isin(subject_ids, fold['val_subjects'])
 
-train_win          = windows[train_mask]
-test_win, test_lab = windows[test_mask], labels[test_mask]
-test_subj          = subject_ids[test_mask]
+train_win, train_lab = windows[train_mask], labels[train_mask]
+test_win,  test_lab  = windows[eval_mask],  labels[eval_mask]
+test_subj            = subject_ids[eval_mask]
 
 mean, std = compute_normalization_stats(train_win)
+train_win = apply_normalization(train_win, mean, std)
 test_win  = apply_normalization(test_win, mean, std)
-print(f"Test windows: {test_win.shape}  HC={(test_lab==0).sum()}  PD={(test_lab==1).sum()}")
+print(f"Val windows (layer selection): {test_win.shape}  HC={(test_lab==0).sum()}  PD={(test_lab==1).sum()}")
 
 # ── Model ─────────────────────────────────────────────────────────────────────
 config = PatchTSTConfig(
@@ -112,7 +114,7 @@ class PatchTSTClassifier(nn.Module):
 
 model = PatchTSTClassifier().to(device)
 model.load_state_dict(torch.load(
-    osp.join(C.CKPT_DIR, 'patchtst_fold1_best.pt'), map_location=device))
+    osp.join(C.CKPT_DIR, 'patchtst_fold1_best.pt'), map_location=device, weights_only=True))
 model.eval()
 print("Model loaded.")
 
@@ -132,20 +134,25 @@ LAYER_DISPLAY = {
     'layer_2':   'Transformer Layer 2',
 }
 
-model.encoder.encoder.embedder.register_forward_hook(make_hook('embedding'))
-model.encoder.encoder.layers[0].register_forward_hook(make_hook('layer_0'))
-model.encoder.encoder.layers[1].register_forward_hook(make_hook('layer_1'))
-model.encoder.encoder.layers[2].register_forward_hook(make_hook('layer_2'))
-
 def extract_window_acts(win_array, lab_array, batch_size=32):
+    handles = [
+        model.encoder.encoder.embedder.register_forward_hook(make_hook('embedding')),
+        model.encoder.encoder.layers[0].register_forward_hook(make_hook('layer_0')),
+        model.encoder.encoder.layers[1].register_forward_hook(make_hook('layer_1')),
+        model.encoder.encoder.layers[2].register_forward_hook(make_hook('layer_2')),
+    ]
     loader = DataLoader(PADSDataset(win_array, lab_array),
                         batch_size=batch_size, shuffle=False)
     collected = {n: [] for n in LAYER_NAMES}
-    with torch.no_grad():
-        for x, _ in loader:
-            _ = model(x.to(device))
-            for name in LAYER_NAMES:
-                collected[name].append(hook_outputs[name].numpy().mean(axis=(1, 2)))
+    try:
+        with torch.no_grad():
+            for x, _ in loader:
+                _ = model(x.to(device))
+                for name in LAYER_NAMES:
+                    collected[name].append(hook_outputs[name].numpy().mean(axis=(1, 2)))
+    finally:
+        for h in handles:
+            h.remove()
     return {n: np.concatenate(v, axis=0) for n, v in collected.items()}
 
 # ── Extract and aggregate to subject level ────────────────────────────────────

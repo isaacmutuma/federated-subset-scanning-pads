@@ -36,21 +36,36 @@ RAW_CACHE = os.environ.get('RAW_CACHE', '/content/cvs_raw.pkl')
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
+def atomic_json_dump(obj, path):
+    tmp = f'{path}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
 def norm_stats(k):
     """Per-channel mean/std of fold k's PADS training windows (cached: PADS is loaded only once)."""
     path = osp.join(OUT_DIR, f'norm_fold{k}.json')
     if osp.exists(path):
-        d = json.load(open(path)); return np.array(d['mean'], np.float32), np.array(d['std'], np.float32)
+        with open(path) as f:
+            d = json.load(f)
+        return np.array(d['mean'], np.float32), np.array(d['std'], np.float32)
     base = pads_paths()
     manifest, HC, PD, _ = load_manifest(base)
-    records = pickle.load(open(RAW_CACHE, 'rb')) if osp.exists(RAW_CACHE) else load_raw(base, manifest)
+    if osp.exists(RAW_CACHE):
+        with open(RAW_CACHE, 'rb') as f:
+            records = pickle.load(f)
+    else:
+        records = load_raw(base, manifest)
     W, L, S, _, _ = window_records(records, 'none', seed=C.RANDOM_STATE)
     N = np.where(L == HC, 0, np.where(L == PD, 1, 2))
     folds = make_folds(S[N < 2], N[N < 2])
     for j, f in enumerate(folds, start=1):
         m, s = compute_normalization_stats(W[np.isin(S, f['train_subjects'])])
-        json.dump({'mean': m.tolist(), 'std': s.tolist()}, open(osp.join(OUT_DIR, f'norm_fold{j}.json'), 'w'))
-    d = json.load(open(path)); return np.array(d['mean'], np.float32), np.array(d['std'], np.float32)
+        atomic_json_dump({'mean': m.tolist(), 'std': s.tolist()}, osp.join(OUT_DIR, f'norm_fold{j}.json'))
+    with open(path) as f:
+        d = json.load(f)
+    return np.array(d['mean'], np.float32), np.array(d['std'], np.float32)
 
 
 class Server:
@@ -62,7 +77,9 @@ class Server:
         self.hc_counts = site_counts(sup['val_hc_act'], self.edges)
         self.mean, self.std = norm_stats(k)
         self.model, _ = build_classifier()
-        self.model.load_state_dict(torch.load(osp.join(C.CKPT_DIR, f'patchtst_fold{k}_best.pt'), map_location=device))
+        self.model.load_state_dict(
+            torch.load(osp.join(C.CKPT_DIR, f'patchtst_fold{k}_best.pt'), map_location=device, weights_only=True)
+        )
         self.model.to(device).eval()
 
     def features(self, windows):
@@ -107,7 +124,7 @@ def segment_scores(srv, act, p1, inten, seg, base_segs):
 def boot_mean_ci(x, n_boot=2000, seed=42):
     x = np.asarray([v for v in x if np.isfinite(v)])
     if len(x) == 0:
-        return {'mean': None, 'ci': [None, None], 'n': 0}
+        return {'mean': None, 'ci': [None, None], 'p': None, 'n': 0}
     rng = np.random.RandomState(seed)
     b = [x[rng.randint(0, len(x), len(x))].mean() for _ in range(n_boot)]
     p = 2 * min((np.array(b) <= 0).mean(), (np.array(b) >= 0).mean())

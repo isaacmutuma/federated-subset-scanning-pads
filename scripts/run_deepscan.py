@@ -32,18 +32,14 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
 from src.training.metrics import (compute_metrics, aggregate_fold_metrics,
                                    print_fold_results, print_summary,
                                    spec_at_sens, bootstrap_auc_ci,
-                                   paired_bootstrap_auc_diff)
+                                   paired_bootstrap_auc_diff,
+                                   paired_fold_bootstrap_auc_diff)
 from src.scanning.histograms import make_global_edges, site_counts, pvalues_from_counts
 
 try:
@@ -52,15 +48,8 @@ try:
     ART_AVAILABLE = True
     print("ART subsetscanning loaded.")
 except ImportError:
-    print("Installing adversarial-robustness-toolbox...")
-    os.system('pip install -q adversarial-robustness-toolbox')
-    try:
-        from art.defences.detector.evasion.subsetscanning.scanner import Scanner
-        from art.defences.detector.evasion.subsetscanning.scoring_functions import ScoringFunctions
-        ART_AVAILABLE = True
-    except Exception:
-        ART_AVAILABLE = False
-        print("ART not available.")
+    ART_AVAILABLE = False
+    print("ART not available — Method A only (install adversarial-robustness-toolbox for Methods B/C).")
 
 ACT_DIR = os.environ.get('ACT_DIR', osp.join(C.RESULTS_DIR, 'activations'))
 assert osp.exists(ACT_DIR), f"Run extract_activations.py first. Not found: {ACT_DIR}"
@@ -117,7 +106,8 @@ def eval_mask(k, split, n):
 # node 1's p-value was scanned.) A window with no p-value <= a_max has no candidate
 # subset: ART raises on the empty search, but the correct scan score is 0
 # ("nothing anomalous"), so it is scored 0 and counted separately from genuine errors.
-FGSS_FAILURES = {'individ': 0, 'group': 0, 'individ_empty_subset': 0}
+FGSS_FAILURES = {'individ': 0, 'group': 0, 'individ_empty_subset': 0, 'group_empty_subset': 0}
+_FIRST_ERR_LOGGED = set()
 
 def safe_individ_score(pvals_1d, a_max=A_MAX, score_fn=None):
     if pvals_1d.min() > a_max:
@@ -128,25 +118,39 @@ def safe_individ_score(pvals_1d, a_max=A_MAX, score_fn=None):
             pvalues=np.stack([pvals_1d, pvals_1d], axis=1).astype(np.float64),
             a_max=a_max, score_function=score_fn)
         return float(score)
-    except Exception:
+    except Exception as exc:
         FGSS_FAILURES['individ'] += 1
+        if 'individ' not in _FIRST_ERR_LOGGED:
+            _FIRST_ERR_LOGGED.add('individ')
+            print(f"  [WARN] safe_individ_score failed: {type(exc).__name__}: {exc}")
         return np.nan
 
 
 def safe_group_score(p_subj_2d, a_max=A_MAX, restarts=RESTARTS, score_fn=None, seed=None):
+    # A subject with no p-value <= a_max has no candidate anomalous subset -> score 0.0 (as Method B).
+    if p_subj_2d.min() > a_max:
+        FGSS_FAILURES['group_empty_subset'] += 1
+        return 0.0, 0, 0
     # fgss_for_nets: restart 0 starts from all nodes (deterministic); restarts 1..n-1 start
     # from a random node subset drawn with the GLOBAL np.random, which ART never seeds.
-    # Seeding per subject makes Method C reproducible and independent of scoring order.
-    if seed is not None:
-        np.random.seed(seed)
+    # Save/restore global RNG state so seeding per subject does not leak side effects.
+    rng_state = np.random.get_state() if seed is not None else None
     try:
+        if seed is not None:
+            np.random.seed(seed)
         p_3d = np.stack([p_subj_2d, p_subj_2d], axis=2).astype(np.float64)
         best_score, image_sub, node_sub, _ = Scanner.fgss_for_nets(
             pvalues=p_3d, a_max=a_max, restarts=restarts, score_function=score_fn)
         return float(best_score), len(image_sub), len(node_sub)
-    except Exception:
+    except Exception as exc:
         FGSS_FAILURES['group'] += 1
+        if 'group' not in _FIRST_ERR_LOGGED:
+            _FIRST_ERR_LOGGED.add('group')
+            print(f"  [WARN] safe_group_score failed: {type(exc).__name__}: {exc}")
         return np.nan, 0, 0
+    finally:
+        if rng_state is not None:
+            np.random.set_state(rng_state)
 
 
 def subject_scores(p_matrix, subj, method, score_fn=None):
@@ -168,10 +172,22 @@ def subject_scores(p_matrix, subj, method, score_fn=None):
 
 def fold_metrics(y, scores):
     keep = ~np.isnan(scores)
+    if len(np.unique(y[keep])) < 2:
+        return {'auc': None, 'sensitivity': None, 'specificity': None, 'balanced_acc': None,
+                'threshold': None, 'spec_at_90sens': None, 'n_failed_subjects': int((~keep).sum())}
     m = compute_metrics(y[keep], scores[keep])
-    m['spec_at_90sens'] = spec_at_sens(y[keep], scores[keep], 0.9)
     m['n_failed_subjects'] = int((~keep).sum())
     return m
+
+
+def _sanitize_json(obj):
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 # ── Run DeepScan per layer ────────────────────────────────────────────────────
@@ -262,15 +278,24 @@ for layer in LAYERS_TO_SCAN:
         layer_result[f'aggregate_{method}'] = agg
     if 'group' in METHODS:
         a, c = np.array(pooled['mean']), np.array(pooled['group'])
+        folds_arr = np.array(pooled['fold'])
         keep = ~(np.isnan(a) | np.isnan(c))
-        layer_result['paired_A_vs_C'] = paired_bootstrap_auc_diff(y_pool[keep], a[keep], c[keep])
-        print(f"\nPaired A vs C (pooled): {layer_result['paired_A_vs_C']}")
+        # Primary A - C uses fold-stratified paired bootstrap so unbounded per-fold FGSS scales are never mixed
+        fy, fa, fc = [], [], []
+        for fk in sorted(set(pooled['fold'])):
+            mk = keep & (folds_arr == fk)
+            if len(np.unique(y_pool[mk])) >= 2:
+                fy.append(y_pool[mk]); fa.append(a[mk]); fc.append(c[mk])
+        layer_result['paired_A_vs_C'] = paired_fold_bootstrap_auc_diff(fy, fa, fc)
+        layer_result['paired_A_vs_C_pooled'] = paired_bootstrap_auc_diff(y_pool[keep], a[keep], c[keep])
+        print(f"\nPaired A vs C (fold-stratified): {layer_result['paired_A_vs_C']}")
+        print(f"Paired A vs C (pooled):          {layer_result['paired_A_vs_C_pooled']}")
     print(f"FGSS failures (this layer): {FGSS_FAILURES}")
 
     all_results[layer] = layer_result
     with open(RESULTS_FILE, 'w') as f:
-        json.dump({'layer': layer, 'evaluation': 'subject-level mean pooling',
-                   **layer_result}, f, indent=2)
+        json.dump(_sanitize_json({'layer': layer, 'evaluation': 'subject-level mean pooling',
+                                  **layer_result}), f, indent=2, allow_nan=False)
 
 # ── Final comparison table ────────────────────────────────────────────────────
 print(f"\n{'#'*60}")

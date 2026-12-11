@@ -70,8 +70,9 @@ def pretrain(train_w, val_w, seed):
             opt.zero_grad(); loss.backward(); opt.step()
         sched.step()
         model.eval()
-        with torch.no_grad():
-            torch.manual_seed(seed)                                    # same masks every epoch
+        fork_devs = [device] if device.type == 'cuda' else []
+        with torch.no_grad(), torch.random.fork_rng(devices=fork_devs):
+            torch.manual_seed(seed)                                    # same val masks without resetting train RNG
             vl = float(np.mean([model(past_values=to_t(val_w[j:j + BATCH])).loss.item()
                                 for j in range(0, len(val_w), BATCH)]))
         if vl < best - 1e-4:
@@ -81,6 +82,8 @@ def pretrain(train_w, val_w, seed):
             wait += 1
             if wait >= PATIENCE:
                 break
+    if best_state is None:
+        raise RuntimeError(f"Pretraining produced no valid checkpoint (best val loss={best})")
     print(f"    pretrain stopped at epoch {ep + 1}, best val reconstruction loss {best:.4f}")
     return best_state, best
 
@@ -111,11 +114,13 @@ if __name__ == '__main__':
             ck = osp.join(CKPT_DIR, f'{variant}_fold{k}.pt')
             t0 = time.time()
             if osp.exists(ck):
-                state = torch.load(ck, map_location='cpu'); vloss = None
+                state = torch.load(ck, map_location='cpu', weights_only=True); vloss = None
             else:
                 print(f"[{variant}] fold {k}: pretraining on {int((tr & keep).sum())} windows")
                 state, vloss = pretrain(norm(tr & keep), norm(va & keep), seed=C.RANDOM_STATE + k)
-                torch.save(state, ck)
+                tmp_ck = f'{ck}.tmp'
+                torch.save(state, tmp_ck)
+                os.replace(tmp_ck, ck)
             enc = PatchTSTModel(cfg(False)).to(device)
             missing = enc.load_state_dict({kk[len('model.'):]: v for kk, v in state.items()
                                            if kk.startswith('model.')}, strict=False)

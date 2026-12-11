@@ -51,6 +51,8 @@ def segment_windows(signal, window_size=200, step=200):
     np.ndarray, shape (n_windows, n_channels, window_size)
     """
     n_channels, n_samples = signal.shape
+    if n_samples < window_size:
+        return np.empty((0, n_channels, window_size), dtype=signal.dtype)
     starts = range(0, n_samples - window_size + 1, step)
     windows = np.array([signal[:, s:s + window_size] for s in starts])
     return windows

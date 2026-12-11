@@ -14,6 +14,7 @@ def train_one_epoch(model, loader, optimizer, criterion, device):
     """Run one training epoch. Returns mean loss."""
     model.train()
     total_loss = 0.0
+    n_seen = 0
     for batch in loader:
         if isinstance(batch, (list, tuple)) and len(batch) == 2:
             x, y = batch
@@ -30,13 +31,17 @@ def train_one_epoch(model, loader, optimizer, criterion, device):
         loss.backward()
         optimizer.step()
         total_loss += loss.item() * len(x)
-    return total_loss / len(loader.dataset)
+        n_seen += len(x)
+    if n_seen == 0:
+        raise ValueError("train_one_epoch saw 0 samples (check batch_size vs dataset size with drop_last=True)")
+    return total_loss / n_seen
 
 
 def evaluate(model, loader, criterion, device):
     """Run evaluation. Returns mean loss."""
     model.eval()
     total_loss = 0.0
+    n_seen = 0
     with torch.no_grad():
         for batch in loader:
             if isinstance(batch, (list, tuple)) and len(batch) == 2:
@@ -49,7 +54,10 @@ def evaluate(model, loader, criterion, device):
                 out = model(x)
                 loss = criterion(out, x)
             total_loss += loss.item() * len(x)
-    return total_loss / len(loader.dataset)
+            n_seen += len(x)
+    if n_seen == 0:
+        raise ValueError("evaluate saw 0 samples")
+    return total_loss / n_seen
 
 
 def train_model(model, train_loader, val_loader, optimizer, criterion,
@@ -107,9 +115,11 @@ def train_model(model, train_loader, val_loader, optimizer, criterion,
                     print(f"Early stopping at epoch {epoch}")
                 break
 
-    # Load best checkpoint
+    # Load best checkpoint (guard against NaN/inf val_loss never saving a checkpoint)
+    if not np.isfinite(best_val_loss):
+        raise RuntimeError(f"Training failed: best_val_loss was {best_val_loss} (no checkpoint saved)")
     best_path = f"{checkpoint_dir}/{model_name}_fold{fold_idx + 1}_best.pt"
-    model.load_state_dict(torch.load(best_path, map_location=device))
+    model.load_state_dict(torch.load(best_path, map_location=device, weights_only=True))
     model.eval()
 
     return model, history

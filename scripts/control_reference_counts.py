@@ -5,9 +5,9 @@ Control: how much of Method A's detection comes from the HC reference COUNTS, an
 the quantities the server fixes centrally (bin edges from PADS HC train, tail direction per neuron
 from PADS val PD vs HC train)?
 
-Motivation: in privacy_membership_v2.py the eps = 1 Laplace noise (scale 128 x 10 / eps = 1,280)
-is about 100 times the reference counts (~13 per bin from 130 capped windows), yet Method A AUC
-stayed at 0.863. That suggests the edges and direction, not the counts, carry the signal.
+Motivation: in privacy_membership_v2.py the bounded eps = 1 Laplace noise (scale 2 x 128 x 10 / eps = 2,560)
+is far larger than the reference counts (~13 per bin from 130 capped windows), yet Method A AUC
+stayed near 0.86. That suggests the edges and direction, not the counts, carry the signal.
 
 Every condition uses the main pipeline's edges, test set and Method A score (1 - mean p per window,
 mean over a subject's windows); only the counts or the direction change:
@@ -85,14 +85,18 @@ def capped(acts, subj, rng):
 
 
 def laplace(counts, eps, rng):
-    scale = counts.shape[0] * W_CAP / eps
+    if eps <= 0:
+        raise ValueError(f"eps must be positive, got {eps}")
+    scale = 2.0 * counts.shape[0] * W_CAP / eps
     return np.clip(counts + rng.laplace(0.0, scale, counts.shape), 0.0, None)
 
 
 # scores[condition][draw] -> list over folds of subject-score arrays
+# fold_aucs[condition] -> one scalar AUC per fold (mean over draws for randomised conditions)
 scores = {c: [[]] for c in DETERMINISTIC}
 scores.update({c: [[] for _ in range(N_DRAWS)] for c in RANDOMISED})
 labels, fold_aucs = [], {c: [] for c in DETERMINISTIC + RANDOMISED}
+fold_draw_stds = {c: [] for c in RANDOMISED}
 
 for k in range(1, C.N_SPLITS + 1):
     print(f"\n{'='*55}\nFOLD {k}/{C.N_SPLITS}\n{'='*55}")
@@ -124,20 +128,25 @@ for k in range(1, C.N_SPLITS + 1):
         scores[c][0].append(s)
         fold_aucs[c].append(roc_auc_score(y, s))
 
+    draw_aucs_this_fold = {c: [] for c in RANDOMISED}
     for d in range(N_DRAWS):
         rand_dir = rng.rand(n_neurons) < 0.5
         cap = site_counts(capped(bg, bg_subj, rng), edges).astype(float)
-        rnd = {'random': run(rng.randint(0, 2 * int(real.sum(1).mean() / N_BINS) + 1,
-                                                    real.shape).astype(float), direction),
+        hi_rand = max(1, 2 * int(real.sum(1).mean() / N_BINS))
+        rnd = {'random': run(rng.randint(0, hi_rand + 1,
+                                         real.shape).astype(float), direction),
                'dp_eps10': run(laplace(cap, 10.0, rng), direction),
                'dp_eps1': run(laplace(cap, 1.0, rng), direction),
                'real_random_direction': run(real, rand_dir),
                'flat_random_direction': run(flat, rand_dir)}
         for c, s in rnd.items():
             scores[c][d].append(s)
-            fold_aucs[c].append(roc_auc_score(y, s))
+            draw_aucs_this_fold[c].append(roc_auc_score(y, s))
+    for c in RANDOMISED:
+        fold_aucs[c].append(float(np.mean(draw_aucs_this_fold[c])))
+        fold_draw_stds[c].append(float(np.std(draw_aucs_this_fold[c])))
 
-    print("  " + "  ".join(f"{c} {np.mean(fold_aucs[c][-1 if c in DETERMINISTIC else -N_DRAWS:]):.4f}"
+    print("  " + "  ".join(f"{c} {fold_aucs[c][-1]:.4f}"
                            for c in DETERMINISTIC + RANDOMISED))
 
 # Pooled over folds (355 subjects)
@@ -154,6 +163,8 @@ for c in DETERMINISTIC + RANDOMISED:
     if c in DETERMINISTIC:
         ci = bootstrap_auc_ci(y_all, pooled[0])
         rec['pooled_ci'] = [ci['ci_low'], ci['ci_high']]
+    else:
+        rec['within_fold_draw_std_mean'] = round(float(np.mean(fold_draw_stds[c])), 4)
     results['conditions'][c] = rec
 
 real_p, flat_p = np.concatenate(scores['real'][0]), np.concatenate(scores['flat'][0])

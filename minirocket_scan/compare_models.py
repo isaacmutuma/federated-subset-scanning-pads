@@ -170,6 +170,7 @@ if verdict:
 else:
     print('  -> Not decidable from the available files')
 
+os.makedirs(MR_DIR, exist_ok=True)
 with open(osp.join(MR_DIR, 'model_comparison.json'), 'w') as f:
     json.dump(out, f, indent=2)
 print(f"\nSaved: {osp.join(MR_DIR, 'model_comparison.json')}")

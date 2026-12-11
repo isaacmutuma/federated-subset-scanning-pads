@@ -46,7 +46,7 @@ def load_checkpoint(model, fold_idx, model_name,
     """
     path = os.path.join(checkpoint_dir,
                         f'{model_name}_fold{fold_idx + 1}_best.pt')
-    model.load_state_dict(torch.load(path, map_location='cpu'))
+    model.load_state_dict(torch.load(path, map_location='cpu', weights_only=True))
     model.eval()
     return model
 

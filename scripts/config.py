@@ -13,8 +13,8 @@ Environments:
 import os
 
 
-# ── Set your environment here ─────────────────────────────────────────────────
-ENV = 'colab'   # options: 'colab', 'kaggle', 'local'
+# ── Set your environment here (override via ENV=local|kaggle|colab) ───────────
+ENV = os.environ.get('ENV', 'colab')   # options: 'colab', 'kaggle', 'local'
 # ─────────────────────────────────────────────────────────────────────────────
 
 if ENV == 'colab':
@@ -45,7 +45,7 @@ else:
     raise ValueError(f"Unknown ENV: {ENV}. Must be 'colab', 'kaggle', or 'local'.")
 
 # Side pipelines (e.g. minirocket_scan/) point the shared analysis scripts at their own folder
-RESULTS_DIR = os.environ.get('RESULTS_DIR', RESULTS_DIR)
+RESULTS_DIR = os.environ.get('RESULTS_DIR') or RESULTS_DIR
 
 # ── Model hyperparameters (never change these without updating memory) ─────────
 D_MODEL      = 128
@@ -58,9 +58,9 @@ STRIDE       = 8
 BATCH_SIZE   = 32
 LR           = 1e-4
 WEIGHT_DECAY = 1e-2
-T_MAX        = 50
 PATIENCE     = 20
 MAX_EPOCHS   = 100
+T_MAX        = MAX_EPOCHS   # matches MAX_EPOCHS so CosineAnnealingLR decays monotonically without rebounding
 N_SPLITS     = 5
 RANDOM_STATE = 42
 WINDOW_SIZE  = 200
@@ -71,9 +71,15 @@ HIGHCUT      = 20.0
 ROCKET_KERNELS = 1000
 TRAIN_WRIST = None
 
-# ── Create directories ─────────────────────────────────────────────────────────
-for d in [OUTPUT_DIR, CKPT_DIR, RESULTS_DIR]:
-    os.makedirs(d, exist_ok=True)
+
+def ensure_dirs():
+    for d in [OUTPUT_DIR, CKPT_DIR, RESULTS_DIR]:
+        os.makedirs(d, exist_ok=True)
+
+
+# ── Create directories (skip in read-only/test contexts with CONFIG_MKDIR=0) ──
+if os.environ.get('CONFIG_MKDIR', '1') == '1':
+    ensure_dirs()
 
 print(f"Config loaded — ENV={ENV}")
 print(f"  PADS root:   {PADS_ROOT}")

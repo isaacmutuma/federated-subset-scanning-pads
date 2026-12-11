@@ -130,7 +130,7 @@ if r:
         per_fold = np.array([[f['membership'][key(sz)][0] for sz in sizes] for f in r['folds']])
         mu, sd = per_fold.mean(0), per_fold.std(0)
         lab = 'No noise' if eps is None else f'ε = {eps:g}'
-        ax.errorbar(sizes, mu, yerr=sd, fmt='-' + MARKERS[i], ms=6, color=SERIES[i],
+        ax.errorbar(sizes, mu, yerr=sd, fmt='-' + MARKERS[i % len(MARKERS)], ms=6, color=SERIES[i % len(SERIES)],
                     elinewidth=1.2, capsize=0, mec=SURFACE, mew=1, label=lab)
         ends.append([mu[-1], lab])
     # Direct end labels, nudged apart so close series never collide

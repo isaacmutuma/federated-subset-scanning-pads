@@ -26,12 +26,6 @@ SCRIPT_DIR = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import config as C
 
-# ── Repo setup ────────────────────────────────────────────────────────────────
-if not osp.exists(C.REPO_DIR):
-    os.system(f'git clone https://github.com/isaacmutuma/federated-subset-scanning-pads.git {C.REPO_DIR}')
-else:
-    os.system(f'git -C {C.REPO_DIR} pull origin main')
-
 sys.path.insert(0, C.REPO_DIR)
 os.chdir(C.REPO_DIR)
 
@@ -229,13 +223,18 @@ for fold_idx, fold in enumerate(folds):
     # Oversample HC to balance training
     hc_idx = np.where(train_lab == 0)[0]
     pd_idx = np.where(train_lab == 1)[0]
-    hc_os  = resample(hc_idx, replace=True, n_samples=len(pd_idx), random_state=C.RANDOM_STATE)
+    hc_os  = resample(hc_idx, replace=True, n_samples=len(pd_idx), random_state=C.RANDOM_STATE + fold_idx)
     idx    = np.concatenate([hc_os, pd_idx])
-    np.random.shuffle(idx)
+    np.random.RandomState(C.RANDOM_STATE + fold_idx).shuffle(idx)
     train_win, train_lab = train_win[idx], train_lab[idx]
 
+    torch.manual_seed(C.RANDOM_STATE + fold_idx)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(C.RANDOM_STATE + fold_idx)
+    gen = torch.Generator().manual_seed(C.RANDOM_STATE + fold_idx)
+
     train_loader = DataLoader(PADSDataset(train_win, train_lab),
-                              batch_size=C.BATCH_SIZE, shuffle=True, drop_last=True)
+                              batch_size=C.BATCH_SIZE, shuffle=True, drop_last=True, generator=gen)
     val_loader   = DataLoader(PADSDataset(val_win,   val_lab),
                               batch_size=C.BATCH_SIZE, shuffle=False)
     test_loader  = DataLoader(PADSDataset(test_win,  test_lab),
@@ -245,7 +244,7 @@ for fold_idx, fold in enumerate(folds):
     if osp.exists(ckpt_path):
         print(f"Checkpoint found — skipping training for fold {fold_idx+1}")
         model = PatchTSTClassifier().to(device)
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model.eval()
     else:
         # ── Train from scratch ────────────────────────────────────────────────
@@ -254,7 +253,7 @@ for fold_idx, fold in enumerate(folds):
 
         model     = PatchTSTClassifier().to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=C.LR, weight_decay=C.WEIGHT_DECAY)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=C.T_MAX)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=C.MAX_EPOCHS)
         criterion = nn.CrossEntropyLoss()
 
         best_val_loss    = float('inf')
@@ -262,7 +261,7 @@ for fold_idx, fold in enumerate(folds):
 
         for epoch in range(1, C.MAX_EPOCHS + 1):
             model.train()
-            train_loss = 0.0
+            train_loss, n_seen = 0.0, 0
             for x, y in train_loader:
                 x, y = x.to(device), y.to(device)
                 optimizer.zero_grad()
@@ -271,29 +270,35 @@ for fold_idx, fold in enumerate(folds):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 train_loss += loss.item() * len(x)
-            train_loss /= len(train_loader.dataset)
+                n_seen += len(x)
+            train_loss /= max(1, n_seen)
             scheduler.step()
 
             model.eval()
-            val_loss = 0.0
+            val_loss, n_val = 0.0, 0
             with torch.no_grad():
                 for x, y in val_loader:
                     x, y = x.to(device), y.to(device)
                     val_loss += criterion(model(x), y).item() * len(x)
-            val_loss /= len(val_loader.dataset)
+                    n_val += len(x)
+            val_loss /= max(1, n_val)
             print(f"Epoch {epoch:3d}/{C.MAX_EPOCHS}  Train: {train_loss:.4f}  Val: {val_loss:.4f}")
 
             if val_loss < best_val_loss:
                 best_val_loss    = val_loss
                 patience_counter = 0
-                torch.save(model.state_dict(), ckpt_path)
+                tmp_ckpt = f'{ckpt_path}.tmp'
+                torch.save(model.state_dict(), tmp_ckpt)
+                os.replace(tmp_ckpt, ckpt_path)
             else:
                 patience_counter += 1
                 if patience_counter >= C.PATIENCE:
                     print(f"Early stopping at epoch {epoch}  (best val: {best_val_loss:.4f})")
                     break
 
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        if not np.isfinite(best_val_loss):
+            raise RuntimeError(f"Fold {fold_idx + 1} failed: best_val_loss={best_val_loss}")
+        model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         model.eval()
 
     # ── Evaluate: subject-level mean pooling ──────────────────────────────────

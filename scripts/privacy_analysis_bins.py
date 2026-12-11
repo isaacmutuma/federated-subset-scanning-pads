@@ -127,7 +127,7 @@ all_results = {
     'attack': 'closed-set window->subject linkage, multinomial LR, 80/20 windows per subject',
     'n_attack_subjects_per_fold': n_subj,
     'chance_top1': float(np.mean([1 / n for n in n_subj])),
-    'chance_top5': float(np.mean([5 / n for n in n_subj])),
+    'chance_top5': float(np.mean([min(5, n) / n for n in n_subj])),
     'per_bin': {}, 'raw_reid': {},
 }
 
@@ -145,16 +145,22 @@ for n_bins in BIN_COUNTS:
     print(f"\n{'='*55}\nN_BINS = {n_bins}\n{'='*55}")
     p1, p5, q1, q5, aucs = [], [], [], [], []
     for f in fold_data:
+        # Fit attack-side edges/direction/counts on attack-train windows only (no leakage from f['te'])
+        hc_tr = f['hc_train'][f['tr']]
+        edges_att = make_global_edges(hc_tr, n_bins)
+        dir_att = f['val_pd'].mean(0) > hc_tr.mean(0)
+        counts_att = site_counts(hc_tr if BACKGROUND == 'hc_train' else f['bg'], edges_att)
+
+        X_p = pvalues_from_counts(counts_att, edges_att, f['hc_train'], dir_att, ALPHA)
+        a, b = reid_attack(X_p, f['hc_subj'], f['tr'], f['te']); p1.append(a); p5.append(b)
+
+        X_q = bin_index(f['hc_train'], edges_att).astype(float)
+        a, b = reid_attack(X_q, f['hc_subj'], f['tr'], f['te']); q1.append(a); q5.append(b)
+
+        # Utility evaluation uses the exact deployed pipeline (full hc_train edges + BACKGROUND counts)
         edges = make_global_edges(f['hc_train'], n_bins)
         direction = f['val_pd'].mean(0) > f['hc_train'].mean(0)
         counts = site_counts(f['bg'], edges)
-
-        X_p = pvalues_from_counts(counts, edges, f['hc_train'], direction, ALPHA)
-        a, b = reid_attack(X_p, f['hc_subj'], f['tr'], f['te']); p1.append(a); p5.append(b)
-
-        X_q = bin_index(f['hc_train'], edges).astype(float)
-        a, b = reid_attack(X_q, f['hc_subj'], f['tr'], f['te']); q1.append(a); q5.append(b)
-
         p_test = pvalues_from_counts(counts, edges, f['test'], direction, ALPHA)
         aucs.append(method_a_auc(p_test, f['test_subj'], f['test_lab']))
 

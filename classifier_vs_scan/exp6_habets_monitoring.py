@@ -35,7 +35,7 @@ from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
 
 from common import C, OUT_DIR, git_commit, save_json
-from monitor_common import FOLDS, METHODS, MIN_WIN, Server, segment_scores, boot_mean_ci
+from monitor_common import FOLDS, METHODS, ALARM_Q, MIN_WIN, Server, segment_scores, boot_mean_ci, atomic_json_dump
 
 HABETS_DIR = os.environ.get('HABETS_DIR', osp.join(OUT_DIR, 'habets'))
 BASE_DAYS  = int(os.environ.get('BASE_DAYS', '3'))
@@ -47,8 +47,10 @@ os.makedirs(SCORE_DIR, exist_ok=True)
 
 def beeps_table():
     b = pd.read_csv(osp.join(HABETS_DIR, 'beeps.csv'), dtype={'ID': str}, parse_dates=['beep_time_start'])
-    b['motor'] = b[['tremor', 'slowness', 'stiffness']].mean(axis=1) * 3 / 5 \
-        + ((8 - b['walk_well']) + (8 - b['mobility_well'])) / 5
+    motor_items = pd.concat(
+        [b[['tremor', 'slowness', 'stiffness']], 8 - b[['walk_well', 'mobility_well']]], axis=1
+    )
+    b['motor'] = motor_items.mean(axis=1, skipna=False)
     b['off'] = np.where(b['sanpar_onoff'] == 1, 1.0, np.where(b['sanpar_onoff'] == 3, 0.0, np.nan))
     first = b.groupby('ID')['beep_time_start'].transform('min').dt.normalize()
     b['day'] = (b['beep_time_start'].dt.normalize() - first).dt.days
@@ -58,50 +60,67 @@ def beeps_table():
 
 def run_fold(k, beeps):
     path = osp.join(SCORE_DIR, f'fold{k}.json')
-    cached = json.load(open(path)) if osp.exists(path) else {}
+    meta = {'base_days': BASE_DAYS, 'min_windows': MIN_WIN}
+    cached = {}
+    if osp.exists(path):
+        with open(path) as f:
+            raw = json.load(f)
+        if raw.get('_meta') == meta or ('_meta' not in raw and BASE_DAYS == 3 and MIN_WIN == 10):
+            cached = raw
+    cached['_meta'] = meta
     srv = None
     for pid in sorted(beeps['ID'].unique()):
         if pid in cached or not osp.exists(osp.join(HABETS_DIR, f'{pid}.npz')):
             continue
         srv = srv or Server(k)
-        z = np.load(osp.join(HABETS_DIR, f'{pid}.npz'))
-        act, p1 = srv.features(z['windows'])
+        with np.load(osp.join(HABETS_DIR, f'{pid}.npz')) as z:
+            windows, side_arr, inten, beep_arr = z['windows'], z['side'], z['intensity'], z['beep']
+        act, p1 = srv.features(windows)
         pb = beeps[beeps['ID'] == pid]
         base_beeps = set(pb.loc[pb['is_base'], 'beep'].astype(int))
         res = {}
         for side in ('left', 'right'):
-            m = z['side'] == side
-            sc, thr = segment_scores(srv, act[m], p1[m], z['intensity'][m], z['beep'][m], base_beeps)
+            m = side_arr == side
+            sc, thr = segment_scores(srv, act[m], p1[m], inten[m], beep_arr[m], base_beeps)
             if sc is not None:
                 res[side] = {'scores': {str(int(b)): v for b, v in sc.items()}, 'thr': thr}
         cached[pid] = res
-        json.dump(cached, open(path, 'w'))
-        print(f'  fold {k} {pid}: {len(z["beep"])} windows, sides {list(res)}')
+        atomic_json_dump(cached, path)
+        print(f'  fold {k} {pid}: {len(beep_arr)} windows, sides {list(res)}')
     return cached
 
 
 def combine(folds_out, beeps):
-    """Per beep: score per method averaged over sides then folds; alarm if any side's fold-mean score
-    exceeds that side's fold-mean threshold."""
+    """Per beep: score per method averaged over folds and available wrists. Alarm threshold is the
+    ALARM_Q quantile of the person's own fold- and wrist-averaged LOSO baseline scores (calibrated
+    to the exact nominal 5% rate, matching exp7)."""
     rows = []
     for pid in sorted(beeps['ID'].unique()):
         per_side = {}
         for side in ('left', 'right'):
-            fo = [f[pid][side] for f in folds_out if pid in f and side in f[pid]]
+            fo = [f[pid][side] for f in folds_out if pid in f and isinstance(f[pid], dict) and side in f[pid]]
             if not fo:
                 continue
             bs = set.intersection(*[set(f['scores']) for f in fo])
-            thr = {m: np.mean([f['thr'][m] for f in fo]) for m in METHODS}
-            per_side[side] = {b: ({m: np.mean([f['scores'][b][m] for f in fo]) for m in METHODS},
-                                  fo[0]['scores'][b].get('baseline', False), thr) for b in bs}
+            per_side[side] = {b: ({m: float(np.mean([f['scores'][b][m] for f in fo])) for m in METHODS},
+                                  bool(fo[0]['scores'][b].get('baseline', False))) for b in bs}
+        person_rows = []
         for b in sorted(set().union(*[set(v) for v in per_side.values()]) if per_side else [], key=int):
             sides = [per_side[s][b] for s in per_side if b in per_side[s]]
             r = {'ID': pid, 'beep': int(b), 'baseline_seg': any(x[1] for x in sides), 'n_sides': len(sides)}
             for m in METHODS:
                 r[m] = float(np.mean([x[0][m] for x in sides]))
-                r[f'alarm_{m}'] = bool(any(x[0][m] > x[2][m] for x in sides))
-            rows.append(r)
-    s = pd.DataFrame(rows)
+            person_rows.append(r)
+        base_rows = [r for r in person_rows if r['baseline_seg']]
+        if not base_rows:
+            continue
+        thr = {m: float(np.quantile([r[m] for r in base_rows], ALARM_Q)) for m in METHODS}
+        for r in person_rows:
+            for m in METHODS:
+                r[f'alarm_{m}'] = bool(r[m] > thr[m])
+        rows.extend(person_rows)
+    cols = ['ID', 'beep', 'baseline_seg', 'n_sides'] + METHODS + [f'alarm_{m}' for m in METHODS]
+    s = pd.DataFrame(rows, columns=cols)
     return s.merge(beeps[['ID', 'beep', 'motor', 'off', 'day', 'is_base', 'beep_time_start']], on=['ID', 'beep'])
 
 
@@ -126,11 +145,11 @@ def evaluate(df):
             res['off_on'][m]['mean_auc'] = round(res['off_on'][m]['mean'] + 0.5, 4)
         a = fu[f'alarm_{m}']
         med = fu.groupby('ID')['motor'].transform('median')
-        res['alarms'][m] = {'followup': round(float(a.mean()), 4),
+        res['alarms'][m] = {'followup': round(float(a.mean()), 4) if len(a) else None,
                             'off': round(float(a[fu['off'] == 1].mean()), 4) if (fu['off'] == 1).any() else None,
                             'on': round(float(a[fu['off'] == 0].mean()), 4) if (fu['off'] == 0).any() else None,
-                            'motor_above_median': round(float(a[fu['motor'] > med].mean()), 4),
-                            'motor_at_or_below_median': round(float(a[fu['motor'] <= med].mean()), 4)}
+                            'motor_above_median': round(float(a[fu['motor'] > med].mean()), 4) if (fu['motor'] > med).any() else None,
+                            'motor_at_or_below_median': round(float(a[fu['motor'] <= med].mean()), 4) if (fu['motor'] <= med).any() else None}
     for b in METHODS:
         if b == PRIMARY:
             continue
@@ -147,7 +166,7 @@ def evaluate(df):
         if len(g) >= MIN_BEEPS and g['motor'].std() > 0:
             r = g[[PRIMARY, 'motor', 'intensity']].rank()
             c = np.corrcoef(r.T.values)
-            denom = np.sqrt((1 - c[0, 2] ** 2) * (1 - c[1, 2] ** 2))
+            denom = np.sqrt(max(0.0, 1.0 - c[0, 2] ** 2) * max(0.0, 1.0 - c[1, 2] ** 2))
             part.append((c[0, 1] - c[0, 2] * c[1, 2]) / denom if denom > 0 else np.nan)
     res['motor_partial_rho_given_intensity'] = boot_mean_ci(part)
     res['per_person_rho'] = {m: {p: round(float(v), 3) for p, v in rho[m].items()} for m in METHODS}

@@ -49,10 +49,8 @@ from src.training.metrics import spec_at_sens
 try:
     from art.defences.detector.evasion.subsetscanning.scanner import Scanner
     from art.defences.detector.evasion.subsetscanning.scoring_functions import ScoringFunctions
-except ImportError:
-    os.system('pip install -q adversarial-robustness-toolbox')
-    from art.defences.detector.evasion.subsetscanning.scanner import Scanner
-    from art.defences.detector.evasion.subsetscanning.scoring_functions import ScoringFunctions
+except ImportError as exc:
+    raise ImportError("adversarial-robustness-toolbox is required; install it in your environment first.") from exc
 
 ACT_DIR = os.environ.get('ACT_DIR', osp.join(C.RESULTS_DIR, 'activations'))
 assert osp.exists(ACT_DIR), f"Run extract_activations.py first. Not found: {ACT_DIR}"
@@ -102,10 +100,12 @@ def split_windows(subj, rng):
 
 
 def release(acts, edges, eps, rng):
-    """Counts a volunteer group would transmit, optionally with eps-DP Laplace noise."""
+    """Counts a volunteer group would transmit, optionally with bounded (replace-one) eps-DP Laplace noise."""
     counts = site_counts(acts, edges).astype(float)
     if eps is not None:
-        scale = counts.shape[0] * W_CAP / eps
+        if eps <= 0:
+            raise ValueError(f"eps must be positive, got {eps}")
+        scale = 2.0 * counts.shape[0] * W_CAP / eps
         counts = np.clip(counts + rng.laplace(0.0, scale, counts.shape), 0.0, None)
     return counts
 
@@ -120,31 +120,45 @@ def lr_score(bins, site_lp, pop_lp):
 
 
 # Method B / C scoring: same as run_deepscan.py
-FAILURES = {'individ': 0, 'group': 0}
+FAILURES = {'individ': 0, 'group': 0, 'individ_empty_subset': 0, 'group_empty_subset': 0}
+_FIRST_ERR_LOGGED = set()
 
 def individ_score(p):
     if p.min() > A_MAX:          # empty subset: the scan score is 0
+        FAILURES['individ_empty_subset'] += 1
         return 0.0
     try:
         score, _, _, _ = Scanner.fgss_individ_for_nets(
             pvalues=np.stack([p, p], axis=1).astype(np.float64), a_max=A_MAX,
             score_function=ScoringFunctions.get_score_bj_fast)
         return float(score)
-    except Exception:
+    except Exception as exc:
         FAILURES['individ'] += 1
+        if 'individ' not in _FIRST_ERR_LOGGED:
+            _FIRST_ERR_LOGGED.add('individ')
+            print(f"  [WARN] individ_score failed: {type(exc).__name__}: {exc}")
         return np.nan
 
 
 def group_score(p_subj, s):
-    np.random.seed(zlib.crc32(f'{GROUP_SEED}-{s}'.encode()))
+    if p_subj.min() > A_MAX:     # empty subset: normal subject gets scan score 0.0 (not NaN)
+        FAILURES['group_empty_subset'] += 1
+        return 0.0
+    rng_state = np.random.get_state()
     try:
+        np.random.seed(zlib.crc32(f'{GROUP_SEED}-{s}'.encode()))
         score, _, _, _ = Scanner.fgss_for_nets(
             pvalues=np.stack([p_subj, p_subj], axis=2).astype(np.float64), a_max=A_MAX,
             restarts=RESTARTS, score_function=ScoringFunctions.get_score_bj_fast)
         return float(score)
-    except Exception:
+    except Exception as exc:
         FAILURES['group'] += 1
+        if 'group' not in _FIRST_ERR_LOGGED:
+            _FIRST_ERR_LOGGED.add('group')
+            print(f"  [WARN] group_score failed: {type(exc).__name__}: {exc}")
         return np.nan
+    finally:
+        np.random.set_state(rng_state)
 
 
 def detection(p, subj, us, y):
@@ -157,7 +171,10 @@ def detection(p, subj, us, y):
     out = {}
     for m, sc in scores.items():
         keep = ~np.isnan(sc)
-        out[m] = (roc_auc_score(y[keep], sc[keep]), spec_at_sens(y[keep], sc[keep], 0.9))
+        if len(np.unique(y[keep])) < 2:
+            out[m] = (float('nan'), float('nan'))
+        else:
+            out[m] = (roc_auc_score(y[keep], sc[keep]), spec_at_sens(y[keep], sc[keep], 0.9))
     return out
 
 
@@ -203,6 +220,8 @@ for k in range(1, C.N_SPLITS + 1):
                     scores = [lr_score(b[bs == s], site_lp, pop_lp) for s in np.r_[site, nonmem]]
                     aucs[a].append(roc_auc_score(y, scores))
             for a in ATTACKERS:
+                if not aucs[a]:
+                    raise ValueError(f"No valid non-member splits for size {size} (pool={len(subjects)})")
                 fold_rec['membership'][f'{a}_size{size}_eps{eps}'] = [
                     round(float(np.mean(aucs[a])), 4), round(float(np.std(aucs[a])), 4)]
             print(f"Membership AUC  volunteers={size:>2}  eps={str(eps):>5}:  "
