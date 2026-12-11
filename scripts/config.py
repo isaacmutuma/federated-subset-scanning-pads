@@ -13,8 +13,8 @@ Environments:
 import os
 
 
-# ── Set your environment here (override via ENV=local|kaggle|colab) ───────────
-ENV = os.environ.get('ENV', 'colab')   # options: 'colab', 'kaggle', 'local'
+# ── Set your environment here (override via PADS_ENV=local|kaggle|colab) ──────
+ENV = os.environ.get('PADS_ENV', 'colab')   # options: 'colab', 'kaggle', 'local'
 # ─────────────────────────────────────────────────────────────────────────────
 
 if ENV == 'colab':

@@ -194,7 +194,8 @@ class TestMonitoringAndSignalInvariants(unittest.TestCase):
 
 class TestConfigAndSecurityHygiene(unittest.TestCase):
     def test_config_import_with_mkdir_disabled_and_t_max_fixed(self):
-        os.environ["ENV"] = "local"
+        os.environ["ENV"] = "/root/.bashrc"        # POSIX shell ENV must not collide with config
+        os.environ["PADS_ENV"] = "local"
         os.environ["CONFIG_MKDIR"] = "0"
         import importlib
         import config as C
